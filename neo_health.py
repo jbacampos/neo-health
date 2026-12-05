@@ -107,6 +107,59 @@ def run_with_retry(operation, *, description, attempts=None,
 # Pocket de segurança do Ubuntu: upgrades vindos daqui são "importantes".
 SECURITY_POCKET_SUFFIX = "-security"
 
+# ============================================================
+# ATUALIZAÇÕES DO SISTEMA
+#
+# A fonte de verdade é a simulação do próprio APT (`-s` nunca altera o
+# sistema). `apt list --upgradable` lista TODO candidato — inclusive os
+# "deferred due to phasing" e os "kept back", que o `apt-get upgrade`
+# normal NÃO aplica — e por isso não serve para contar atualizações
+# pendentes.
+#
+# A saída é fixada em inglês (locale C) porque os blocos de classificação
+# do APT são identificados por texto; o campo de origem das linhas `Inst`
+# informa o pocket (`.../noble-security`).
+# ============================================================
+
+APT_SIMULATION_COMMAND = ("apt-get", "-s", "upgrade")
+
+# LC_ALL prevalece sobre o idioma do sistema; LANGUAGE é fixado também
+# porque o gettext o consulta antes de LC_ALL.
+APT_SIMULATION_LOCALE = {
+    "LC_ALL": "C",
+    "LANG": "C",
+    "LANGUAGE": "C",
+}
+
+# Timeout próprio: a consulta não pode bloquear o neo-health.
+APT_SIMULATION_TIMEOUT_SECONDS = 30
+
+# Cabeçalhos estáveis da simulação em locale C.
+APT_PHASING_HEADER = (
+    "The following upgrades have been deferred due to phasing:"
+)
+APT_KEPT_BACK_HEADER = "The following packages have been kept back:"
+
+# Blocos de pacotes retidos: o APT NÃO os aplica no upgrade normal.
+APT_RETAINED_HEADERS = {
+    APT_PHASING_HEADER: "phased",
+    APT_KEPT_BACK_HEADER: "kept_back",
+}
+
+# Linha final da simulação:
+# "0 upgraded, 0 newly installed, 0 to remove and 7 not upgraded."
+APT_SUMMARY_PATTERN = re.compile(
+    r"^(\d+) upgraded?, \d+ newly installed, \d+ to remove "
+    r"and (\d+) not upgraded\.$"
+)
+
+# Linha `Inst` da simulação. A versão instalada (entre colchetes) é
+# opcional na saída do APT:
+#   Inst libdrm2 [2.4.131-1] (2.4.134-3 Ubuntu:26.04/resolute-updates [amd64])
+APT_INST_LINE_PATTERN = re.compile(
+    r"^Inst\s+(?P<package>\S+)\s+(?:\[[^\]]*\]\s+)?\((?P<origin>.*)\)$"
+)
+
 # Caminho físico do volume de dados do PostgreSQL. O Docker protege
 # /var/lib/docker, então medir esse tamanho exige privilégio de root; quando
 # o processo atual não puder acessá-lo, a medição é reportada como
@@ -469,6 +522,8 @@ def initialize_health_schema(conn):
             root_used_percent REAL, root_free_bytes INTEGER,
             updates_available INTEGER,
             updates_important INTEGER,
+            updates_phased INTEGER,
+            updates_kept_back INTEGER,
             tb_memory_mb REAL, pg_memory_mb REAL,
             tb_database_mb REAL, pg_volume_mb REAL
         )"""
@@ -486,6 +541,12 @@ def initialize_health_schema(conn):
         conn.execute("ALTER TABLE health ADD COLUMN missing_components TEXT")
     if "updates_important" not in columns:
         conn.execute("ALTER TABLE health ADD COLUMN updates_important INTEGER")
+    # Diagnóstico das atualizações retidas: NULL significa "não coletado"
+    # (APT não consultável), nunca zero.
+    if "updates_phased" not in columns:
+        conn.execute("ALTER TABLE health ADD COLUMN updates_phased INTEGER")
+    if "updates_kept_back" not in columns:
+        conn.execute("ALTER TABLE health ADD COLUMN updates_kept_back INTEGER")
     # Backup diário do sistema. Sem DEFAULT: NULL significa "não
     # verificado", e nenhuma verificação que não ocorreu é registrada
     # como 'ok'. Assim os registros existentes permanecem intocados.
@@ -1558,60 +1619,196 @@ def is_important_suite(suite):
     """Diz se o pocket de origem caracteriza uma atualização importante.
 
     Critério: vem do pocket de segurança do Ubuntu (sufixo `-security`),
-    o mesmo sinal usado pelo unattended-upgrades. É o único discriminador
-    disponível na saída de `apt list --upgradable`; alterá-lo aqui muda a
-    classificação em todo o sistema.
+    o mesmo sinal usado pelo unattended-upgrades. A suíte é lida do campo
+    de origem da linha `Inst` da simulação (`.../noble-security`), que
+    aponta o mesmo pocket que o `apt list --upgradable` mostrava; alterar
+    o critério aqui muda a classificação em todo o sistema.
     """
     return bool(suite) and suite.endswith(SECURITY_POCKET_SUFFIX)
 
 
-def parse_upgradable_list(stdout):
-    """Conta pacotes atualizáveis e quantos vêm do pocket de segurança.
+def apt_package_name(token):
+    """Nome do pacote sem o qualificador de arquitetura (`pkg:amd64`)."""
+    return token.split(":", 1)[0]
+
+
+def apt_simulation_environment():
+    """Ambiente da simulação com a saída fixada em inglês (locale C)."""
+    return {**os.environ, **APT_SIMULATION_LOCALE}
+
+
+def parse_inst_line(line):
+    """Extrai (pacote, suíte de origem) de uma linha `Inst`; None se inválida.
+
+    Formato em locale C:
+
+        Inst libdrm2 [2.4.131-1] (2.4.134-3 Ubuntu:26.04/resolute-updates [amd64])
+
+    A suíte é o segundo campo do token de arquivo (`Ubuntu:26.04/noble-
+    security` → `noble-security`). As linhas `Inst` são exatamente os
+    pacotes que o APT pretende instalar/atualizar na simulação.
+    """
+    match = APT_INST_LINE_PATTERN.match(line.strip())
+
+    if match is None:
+        return None
+
+    name = apt_package_name(match.group("package"))
+
+    for token in match.group("origin").split():
+        if "/" in token:
+            return name, token.split("/", 1)[1]
+
+    return name, ""
+
+
+def parse_apt_package_block(lines, start):
+    """Pacotes do bloco indentado que segue um cabeçalho; devolve (nomes, fim).
+
+    O APT lista os pacotes em linhas indentadas por dois espaços. O bloco
+    termina na primeira linha vazia ou não indentada, então a ordem dos
+    blocos na saída não importa.
+    """
+    packages = []
+    index = start
+
+    while index < len(lines):
+        line = lines[index]
+
+        if not line.strip() or not line[:1].isspace():
+            break
+
+        packages.extend(apt_package_name(token) for token in line.split())
+        index += 1
+
+    return packages, index
+
+
+def parse_upgrade_simulation(stdout):
+    """Classifica a saída de `LC_ALL=C apt-get -s upgrade` em três grupos.
+
+    - aplicáveis: pacotes com linha `Inst` — o que `apt-get upgrade`
+      aplicaria de fato (fonte de verdade da contagem);
+    - phased: pacotes do bloco "deferred due to phasing";
+    - kept back: pacotes do bloco "have been kept back".
+
+    Devolve {"applicable": [...], "important": int, "phased": [...],
+    "kept_back": [...]} (listas ordenadas e sem duplicatas) ou None quando
+    a saída não puder ser interpretada com segurança — uma falha nunca é
+    convertida em "zero atualizações".
 
     Isolado do subprocesso para poder ser exercitado sem o APT.
     """
-    total = 0
-    important = 0
+    lines = stdout.splitlines()
 
-    for line in stdout.splitlines():
-        if not line or line.startswith("Listing..."):
+    applicable = set()
+    security = set()
+    retained = {"phased": set(), "kept_back": set()}
+    upgraded_total = None
+
+    index = 0
+    while index < len(lines):
+        stripped = lines[index].strip()
+
+        summary = APT_SUMMARY_PATTERN.match(stripped)
+        if summary:
+            upgraded_total = int(summary.group(1))
+
+        if stripped in APT_RETAINED_HEADERS:
+            packages, index = parse_apt_package_block(lines, index + 1)
+            retained[APT_RETAINED_HEADERS[stripped]].update(packages)
             continue
 
-        total += 1
+        if stripped.startswith("Inst "):
+            parsed = parse_inst_line(stripped)
 
-        name, _, remainder = line.partition("/")
-        if not name or not remainder:
-            continue
+            if parsed is not None:
+                name, suite = parsed
+                applicable.add(name)
 
-        suite = remainder.split(" ", 1)[0]
+                if is_important_suite(suite):
+                    security.add(name)
 
-        if is_important_suite(suite):
-            important += 1
+        index += 1
 
-    return {"total": total, "important": important}
+    # A linha de resumo é a evidência de QUANTOS pacotes seriam
+    # atualizados e é obrigatória numa execução bem-sucedida: sem ela a
+    # saída não foi compreendida. Se divergir das linhas `Inst`, idem. Em
+    # ambos os casos a classificação é indeterminada — nunca "zero".
+    if upgraded_total is None or upgraded_total != len(applicable):
+        return None
+
+    return {
+        "applicable": sorted(applicable),
+        "important": len(applicable & security),
+        "phased": sorted(retained["phased"]),
+        "kept_back": sorted(retained["kept_back"]),
+    }
+
+
+def describe_retained_updates(updates):
+    """Resumo das atualizações retidas; None quando não houver nenhuma.
+
+    Apenas diagnóstico: phased e kept back não são aplicáveis pelo
+    `apt-get upgrade` normal e não geram alerta.
+    """
+    if not updates:
+        return None
+
+    parts = []
+
+    phased = updates.get("phased") or 0
+    kept_back = updates.get("kept_back") or 0
+
+    if phased:
+        parts.append(f"{phased} phasing")
+
+    if kept_back:
+        parts.append(f"{kept_back} kept back")
+
+    return ", ".join(parts) or None
 
 
 def get_updates():
-    """Obtém pacotes atualizáveis, separando os de origem de segurança.
+    """Consulta as atualizações que o APT aplicaria no upgrade normal.
 
-    Devolve {"total": int, "important": int} ou None quando o APT não pôde
-    ser consultado. `apt list --upgradable` expõe o pocket no campo
-    `pacote/pocket`, o que permite distinguir atualizações importantes.
+    Devolve {"total": int, "important": int, "phased": int,
+    "kept_back": int, "phased_packages": [...], "kept_back_packages": [...]}
+    ou None quando o APT não pôde ser consultado — uma falha NUNCA vira
+    zero atualizações.
+
+    `total` conta somente o que `apt-get upgrade` aplicaria: pacotes
+    deferred due to phasing e kept back ficam de fora da contagem (e não
+    geram alerta), mas continuam disponíveis para diagnóstico.
     """
     try:
         result = subprocess.run(
-            ["apt", "list", "--upgradable"],
+            list(APT_SIMULATION_COMMAND),
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=APT_SIMULATION_TIMEOUT_SECONDS,
+            env=apt_simulation_environment(),
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.SubprocessError):
+        # Inclui TimeoutExpired: sem resposta, o estado é indeterminado.
         return None
 
     if result.returncode != 0:
         return None
 
-    return parse_upgradable_list(result.stdout)
+    parsed = parse_upgrade_simulation(result.stdout)
+
+    if parsed is None:
+        return None
+
+    return {
+        "total": len(parsed["applicable"]),
+        "important": parsed["important"],
+        "phased": len(parsed["phased"]),
+        "kept_back": len(parsed["kept_back"]),
+        "phased_packages": parsed["phased"],
+        "kept_back_packages": parsed["kept_back"],
+    }
 
 
 def new_verification_id():
@@ -1781,6 +1978,8 @@ def save_health(health, db_path=None):
                 root_free_bytes,
                 updates_available,
                 updates_important,
+                updates_phased,
+                updates_kept_back,
                 tb_memory_mb,
                 pg_memory_mb,
                 tb_database_mb,
@@ -1797,8 +1996,8 @@ def save_health(health, db_path=None):
                 backup_reason
             )
             VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
             """,
             (
@@ -1814,6 +2013,8 @@ def save_health(health, db_path=None):
                 disk["free"] * 1024,
                 updates["total"] if updates else None,
                 updates["important"] if updates else None,
+                updates.get("phased") if updates else None,
+                updates.get("kept_back") if updates else None,
                 tb_memory,
                 pg_memory,
                 docker["postgresql"].get("database_mb"),
@@ -2097,18 +2298,18 @@ def main(save=False, db_path=None):
 
         warn("Pacotes", "não foi possível verificar")
 
-    elif updates["total"] == 0:
-
-        ok("Pacotes", "sistema atualizado")
-
     else:
 
-        total = updates["total"]
-        important = updates["important"]
+        # `total` conta apenas o que `apt-get upgrade` aplicaria de fato:
+        # phased e kept back ficam de fora. Atualizações comuns são
+        # informação, nunca alerta; as de segurança são destacadas à parte,
+        # mantendo a classificação "-security".
+        total = updates.get("total") or 0
+        important = updates.get("important") or 0
 
-        # Atualizações comuns são informação, nunca alerta. As de segurança
-        # são destacadas à parte, mantendo a classificação "-security".
-        if total == 1:
+        if total == 0:
+            ok("Pacotes", "sistema atualizado")
+        elif total == 1:
             info("Pacotes", "1 atualização disponível")
         else:
             info("Pacotes", f"{total} atualizações disponíveis")
@@ -2117,6 +2318,12 @@ def main(save=False, db_path=None):
             warn("Segurança", "1 atualização de segurança")
         elif important > 1:
             warn("Segurança", f"{important} atualizações de segurança")
+
+        # Diagnóstico das retidas: não são aplicáveis e não geram alerta.
+        # A linha é neutra (sem indicador) e só aparece quando há retidas.
+        retained = describe_retained_updates(updates)
+        if retained:
+            print(f"  {'Retidas':<20} {retained}")
 
     # --------------------------------------------------------
     # DOCKER

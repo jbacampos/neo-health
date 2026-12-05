@@ -80,6 +80,55 @@ def docker_unavailable():
     }
 
 
+def apt_simulation(upgraded=(), phased=(), kept_back=(), security=()):
+    """Saída simulada de `LC_ALL=C apt-get -s upgrade` (locale C, sem APT).
+
+    Reproduz a classificação do APT: o bloco "kept back", o bloco
+    "deferred due to phasing", o resumo e as linhas `Inst`/`Conf`.
+    `security` marca quais pacotes atualizáveis vêm do pocket -security.
+    """
+    lines = [
+        "NOTE: This is only a simulation!",
+        "Reading package lists...",
+        "Building dependency tree...",
+        "Reading state information...",
+        "Calculating upgrade...",
+    ]
+
+    if phased:
+        lines.append("The following upgrades have been deferred due to phasing:")
+        lines.append("  " + " ".join(phased))
+        lines.append("")
+
+    if kept_back:
+        lines.append("The following packages have been kept back:")
+        lines.append("  " + " ".join(kept_back))
+        lines.append("")
+
+    if upgraded:
+        lines.append("The following packages will be upgraded:")
+        lines.append("  " + " ".join(upgraded))
+
+    lines.append(
+        f"{len(upgraded)} upgraded, 0 newly installed, 0 to remove "
+        f"and {len(phased) + len(kept_back)} not upgraded."
+    )
+
+    for name in upgraded:
+        pocket = "noble-security" if name in security else "noble-updates"
+        lines.append(
+            f"Inst {name} [1.0-1] (2.0-1 Ubuntu:24.04/{pocket} [amd64])"
+        )
+        lines.append(f"Conf {name} (2.0-1 Ubuntu:24.04/{pocket} [amd64])")
+
+    return "\n".join(lines) + "\n"
+
+
+def apt_result(stdout="", returncode=0):
+    """Resultado mínimo de subprocess.run para a simulação do APT."""
+    return SimpleNamespace(returncode=returncode, stdout=stdout, stderr="")
+
+
 class CollectionValidityTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -238,10 +287,18 @@ class CollectionValidityTests(unittest.TestCase):
         backups=None,
         run_command_error=None,
         updates=None,
+        updates_unavailable=False,
     ):
         """Executa main(save=True) sem tocar o sistema real; devolve (exit, saída)."""
         command_result = SimpleNamespace(returncode=0, stdout="", stderr="")
         listening_ports = None if ports is None else set(ports)
+
+        if updates_unavailable:
+            updates_result = None
+        elif updates is None:
+            updates_result = {"total": 0, "important": 0}
+        else:
+            updates_result = updates
 
         with contextlib.ExitStack() as stack:
             if run_command_error is None:
@@ -274,10 +331,7 @@ class CollectionValidityTests(unittest.TestCase):
                 )
             )
             stack.enter_context(patch.object(
-                neo_health, "get_updates",
-                return_value=(
-                    {"total": 0, "important": 0} if updates is None else updates
-                ),
+                neo_health, "get_updates", return_value=updates_result,
             ))
             stack.enter_context(
                 patch.object(
@@ -415,6 +469,114 @@ class CollectionValidityTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertIn("✓ sistema atualizado", output)
         self.assertNotIn("atualizações disponíveis", output)
+
+    # ----------------------------------------------------------
+    # Atualizações retidas (phasing / kept back) não alertam
+    # ----------------------------------------------------------
+
+    def updates_row(self):
+        return self.last_row([
+            "updates_available", "updates_important",
+            "updates_phased", "updates_kept_back",
+        ])
+
+    def test_phasing_only_does_not_alert_and_keeps_diagnosis(self):
+        updates = {
+            "total": 0,
+            "important": 0,
+            "phased": 4,
+            "kept_back": 0,
+            "phased_packages": ["libdrm-amdgpu1", "libdrm-common",
+                                "libdrm-intel1", "libdrm2"],
+            "kept_back_packages": [],
+        }
+        result, output = self.run_collection(updates=updates)
+        self.assertEqual(result, 0)
+        self.assertIn("✓ sistema atualizado", output)
+        self.assertNotIn("atualizações disponíveis", output)
+        self.assertNotIn("atualizações de segurança", output)
+        self.assertIn("4 phasing", output)
+        self.assertNotIn("kept back", output)
+        self.assertEqual(self.updates_row(), (0, 0, 4, 0))
+
+    def test_kept_back_only_does_not_alert_and_keeps_diagnosis(self):
+        updates = {
+            "total": 0,
+            "important": 0,
+            "phased": 0,
+            "kept_back": 3,
+            "phased_packages": [],
+            "kept_back_packages": ["libegl-mesa0", "libgbm1", "mesa-libgallium"],
+        }
+        result, output = self.run_collection(updates=updates)
+        self.assertEqual(result, 0)
+        self.assertIn("✓ sistema atualizado", output)
+        self.assertNotIn("atualizações disponíveis", output)
+        self.assertIn("3 kept back", output)
+        self.assertNotIn("phasing", output)
+        self.assertEqual(self.updates_row(), (0, 0, 0, 3))
+
+    def test_neo_current_situation_alerts_about_nothing(self):
+        updates = {
+            "total": 0,
+            "important": 0,
+            "phased": 4,
+            "kept_back": 3,
+            "phased_packages": ["libdrm-amdgpu1", "libdrm-common",
+                                "libdrm-intel1", "libdrm2"],
+            "kept_back_packages": ["libegl-mesa0", "libgbm1", "mesa-libgallium"],
+        }
+        result, output = self.run_collection(updates=updates)
+        self.assertEqual(result, 0)
+        self.assertIn("✓ sistema atualizado", output)
+        self.assertNotIn("atualizações disponíveis", output)
+        self.assertNotIn("atualizações de segurança", output)
+        self.assertIn("4 phasing, 3 kept back", output)
+        self.assertEqual(self.updates_row(), (0, 0, 4, 3))
+
+    def test_mixed_situation_alerts_only_the_applicable_count(self):
+        updates = {
+            "total": 2,
+            "important": 1,
+            "phased": 4,
+            "kept_back": 3,
+            "phased_packages": ["libdrm-amdgpu1", "libdrm-common",
+                                "libdrm-intel1", "libdrm2"],
+            "kept_back_packages": ["libegl-mesa0", "libgbm1", "mesa-libgallium"],
+        }
+        result, output = self.run_collection(updates=updates)
+        self.assertEqual(result, 0)
+        self.assertIn("ℹ 2 atualizações disponíveis", output)
+        self.assertIn("⚠ 1 atualização de segurança", output)
+        self.assertNotIn("7 atualizações", output)
+        self.assertNotIn("9 atualizações", output)
+        self.assertIn("4 phasing, 3 kept back", output)
+        self.assertEqual(self.updates_row(), (2, 1, 4, 3))
+
+    def test_normal_updates_keep_the_current_alerting(self):
+        updates = {
+            "total": 5,
+            "important": 0,
+            "phased": 0,
+            "kept_back": 0,
+            "phased_packages": [],
+            "kept_back_packages": [],
+        }
+        result, output = self.run_collection(updates=updates)
+        self.assertEqual(result, 0)
+        self.assertIn("ℹ 5 atualizações disponíveis", output)
+        self.assertNotIn("phasing", output)
+        self.assertNotIn("kept back", output)
+        self.assertEqual(self.updates_row(), (5, 0, 0, 0))
+
+    def test_apt_query_failure_is_not_reported_as_zero_updates(self):
+        result, output = self.run_collection(updates_unavailable=True)
+        self.assertEqual(result, 0)
+        self.assertIn("não foi possível verificar", output)
+        self.assertNotIn("sistema atualizado", output)
+        self.assertNotIn("atualizações disponíveis", output)
+        # Estado indeterminado preservado: NULL, nunca zero.
+        self.assertEqual(self.updates_row(), (None, None, None, None))
 
     # ----------------------------------------------------------
     # D8 — /boot e /boot/efi não são essenciais
@@ -2339,6 +2501,228 @@ class SqliteRobustnessTests(unittest.TestCase):
             ).fetchone()[0]
 
         self.assertEqual(orphans, 0)
+
+
+class UpdateClassificationTests(unittest.TestCase):
+    """Atualizações pendentes: só o que o `apt-get upgrade` aplica conta."""
+
+    def query(self, **scenario):
+        with patch.object(
+            neo_health.subprocess,
+            "run",
+            return_value=apt_result(apt_simulation(**scenario)),
+        ) as run:
+            updates = neo_health.get_updates()
+        return updates, run
+
+    # ----------------------------------------------------------
+    # Cenários da tabela de aceitação
+    # ----------------------------------------------------------
+
+    def test_neo_current_situation_has_no_applicable_updates(self):
+        """4 phased + 3 kept back, 0 aplicáveis: nada a alertar."""
+        phased = ("libdrm-amdgpu1", "libdrm-common", "libdrm-intel1", "libdrm2")
+        kept_back = ("libegl-mesa0", "libgbm1", "mesa-libgallium")
+
+        updates, _ = self.query(phased=phased, kept_back=kept_back)
+
+        self.assertEqual(updates["total"], 0)
+        self.assertEqual(updates["important"], 0)
+        self.assertEqual(updates["phased"], 4)
+        self.assertEqual(updates["kept_back"], 3)
+        self.assertEqual(updates["phased_packages"], sorted(phased))
+        self.assertEqual(updates["kept_back_packages"], sorted(kept_back))
+
+    def test_normal_updates_are_applicable_and_counted(self):
+        names = ("curl", "libssl3", "openssh-client", "tar", "vim")
+
+        updates, _ = self.query(upgraded=names, security=("libssl3", "curl"))
+
+        self.assertEqual(updates["total"], 5)
+        self.assertEqual(updates["important"], 2)
+        self.assertEqual(updates["phased"], 0)
+        self.assertEqual(updates["kept_back"], 0)
+
+    def test_only_phased_updates_are_not_applicable(self):
+        phased = ("libdrm-common", "libdrm2", "libdrm-intel1", "libdrm-amdgpu1")
+
+        updates, _ = self.query(phased=phased)
+
+        self.assertEqual(updates["total"], 0)
+        self.assertEqual(updates["important"], 0)
+        self.assertEqual(updates["phased"], 4)
+        self.assertEqual(updates["kept_back"], 0)
+        self.assertEqual(
+            neo_health.describe_retained_updates(updates), "4 phasing"
+        )
+
+    def test_only_kept_back_updates_are_not_applicable(self):
+        kept_back = ("libegl-mesa0", "libgbm1", "mesa-libgallium")
+
+        updates, _ = self.query(kept_back=kept_back)
+
+        self.assertEqual(updates["total"], 0)
+        self.assertEqual(updates["phased"], 0)
+        self.assertEqual(updates["kept_back"], 3)
+        self.assertEqual(
+            neo_health.describe_retained_updates(updates), "3 kept back"
+        )
+
+    def test_mixed_situation_counts_only_applicable_updates(self):
+        updates, _ = self.query(
+            upgraded=("curl", "libssl3"),
+            security=("libssl3",),
+            phased=("libdrm-common", "libdrm2", "libdrm-intel1", "libdrm-amdgpu1"),
+            kept_back=("libegl-mesa0", "libgbm1", "mesa-libgallium"),
+        )
+
+        self.assertEqual(updates["total"], 2)
+        self.assertEqual(updates["important"], 1)
+        self.assertEqual(updates["phased"], 4)
+        self.assertEqual(updates["kept_back"], 3)
+
+    def test_no_updates_at_all_is_zero_not_indeterminate(self):
+        updates, _ = self.query()
+
+        self.assertEqual(updates, {
+            "total": 0,
+            "important": 0,
+            "phased": 0,
+            "kept_back": 0,
+            "phased_packages": [],
+            "kept_back_packages": [],
+        })
+        self.assertIsNone(neo_health.describe_retained_updates(updates))
+
+    # ----------------------------------------------------------
+    # Robustez da classificação
+    # ----------------------------------------------------------
+
+    def test_verbatim_neo_output_from_the_ticket(self):
+        """Saída real relatada: 0 aplicáveis, 4 phased, 3 kept back."""
+        stdout = (
+            "Reading package lists...\n"
+            "Building dependency tree...\n"
+            "Reading state information...\n"
+            "Calculating upgrade...\n"
+            "The following upgrades have been deferred due to phasing:\n"
+            "  libdrm-amdgpu1 libdrm-common libdrm-intel1 libdrm2\n"
+            "\n"
+            "The following packages have been kept back:\n"
+            "  libegl-mesa0 libgbm1 mesa-libgallium\n"
+            "0 upgraded, 0 newly installed, 0 to remove and 7 not upgraded.\n"
+        )
+
+        parsed = neo_health.parse_upgrade_simulation(stdout)
+
+        self.assertEqual(parsed["applicable"], [])
+        self.assertEqual(parsed["important"], 0)
+        self.assertEqual(parsed["phased"], [
+            "libdrm-amdgpu1", "libdrm-common", "libdrm-intel1", "libdrm2",
+        ])
+        self.assertEqual(parsed["kept_back"], [
+            "libegl-mesa0", "libgbm1", "mesa-libgallium",
+        ])
+
+    def test_block_order_and_inst_position_do_not_matter(self):
+        stdout = "\n".join([
+            "Reading package lists...",
+            "Inst curl [1.0-1] (2.0-1 Ubuntu:24.04/noble-security [amd64])",
+            "Inst vim [1.0-1] (2.0-1 Ubuntu:24.04/noble-updates [amd64])",
+            "The following packages have been kept back:",
+            "  mesa-libgallium",
+            "  libgbm1 libegl-mesa0",
+            "The following upgrades have been deferred due to phasing:",
+            "  libdrm2 libdrm-common",
+            "  libdrm-intel1 libdrm-amdgpu1",
+            "2 upgraded, 0 newly installed, 0 to remove and 7 not upgraded.",
+        ])
+
+        parsed = neo_health.parse_upgrade_simulation(stdout)
+
+        self.assertEqual(parsed["applicable"], ["curl", "vim"])
+        self.assertEqual(parsed["important"], 1)
+        self.assertEqual(parsed["phased"], [
+            "libdrm-amdgpu1", "libdrm-common", "libdrm-intel1", "libdrm2",
+        ])
+        self.assertEqual(parsed["kept_back"], [
+            "libegl-mesa0", "libgbm1", "mesa-libgallium",
+        ])
+
+    def test_architecture_qualified_packages_match_the_inst_lines(self):
+        stdout = "\n".join([
+            "Inst libssl3t64:amd64 [1.0-1] "
+            "(2.0-1 Ubuntu:24.04/noble-security [amd64])",
+            "1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.",
+        ])
+
+        parsed = neo_health.parse_upgrade_simulation(stdout)
+
+        self.assertEqual(parsed["applicable"], ["libssl3t64"])
+        self.assertEqual(parsed["important"], 1)
+
+    def test_apt_execution_failure_is_undefined_not_zero(self):
+        failures = (
+            OSError("apt-get ausente"),
+            subprocess.TimeoutExpired("apt-get", 30),
+        )
+
+        for failure in failures:
+            with patch.object(neo_health.subprocess, "run", side_effect=failure):
+                self.assertIsNone(neo_health.get_updates())
+
+        # Código de saída diferente de zero: erro, não "sem atualizações".
+        with patch.object(
+            neo_health.subprocess,
+            "run",
+            return_value=apt_result("E: não foi possível abrir o cache", 100),
+        ):
+            self.assertIsNone(neo_health.get_updates())
+
+    def test_unreadable_simulation_output_is_undefined_not_zero(self):
+        # Saída vazia com sucesso aparente: sem resumo, não há evidência.
+        with patch.object(
+            neo_health.subprocess, "run", return_value=apt_result("")
+        ):
+            self.assertIsNone(neo_health.get_updates())
+
+        # Resumo diz 3 atualizações, mas nenhuma linha `Inst` as identifica.
+        incoherent = "\n".join([
+            "Reading package lists...",
+            "3 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.",
+        ])
+        self.assertIsNone(neo_health.parse_upgrade_simulation(incoherent))
+
+    def test_query_is_a_read_only_simulation_in_c_locale_with_timeout(self):
+        _, run = self.query(upgraded=("curl",))
+
+        command = run.call_args.args[0]
+        options = run.call_args.kwargs
+
+        self.assertEqual(command, ["apt-get", "-s", "upgrade"])
+        self.assertFalse(
+            {"install", "dist-upgrade", "-y",
+             "--with-new-pkgs", "--allow-change-held-packages"}
+            & set(command)
+        )
+        self.assertTrue(options["capture_output"])
+        self.assertEqual(options["timeout"], 30)
+        self.assertEqual(options["env"]["LC_ALL"], "C")
+        self.assertEqual(options["env"]["LANG"], "C")
+        self.assertEqual(options["env"]["LANGUAGE"], "C")
+
+    def test_retained_updates_never_override_the_applicable_count(self):
+        """A contagem vem das linhas `Inst`, não de `apt list --upgradable`."""
+        updates, run = self.query(
+            upgraded=("curl",),
+            phased=("a", "b"),
+            kept_back=("c",),
+        )
+
+        self.assertEqual(updates["total"], 1)
+        self.assertIn("-s", run.call_args.args[0])
+        self.assertNotIn("list", run.call_args.args[0])
+        self.assertNotIn("--upgradable", run.call_args.args[0])
 
 
 if __name__ == "__main__":
