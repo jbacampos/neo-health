@@ -1,0 +1,14 @@
+[Unit]
+Description=Coleta diária de saúde do Neo
+
+[Service]
+Type=oneshot
+# Índices do APT atualizados antes de medir. A coleta roda às 07:30, mas o
+# apt-daily.timer é aleatorizado (OnCalendar 06:00 + RandomizedDelaySec de
+# até 12 h), então as listas podem estar de horas a um dia defasadas — foi
+# o que fez 16 atualizações (9 de segurança) passarem invisíveis em
+# 2026-12-07, quando o apt-daily só rodou às 10:50.
+# A atualização é best-effort (`-`): falha por rede ou por lock do
+# unattended-upgrades não impede a coleta.
+ExecStartPre=-/usr/bin/timeout 90 /usr/bin/apt-get update
+ExecStart=/usr/bin/python3 /opt/neo-health/neo_health.py --save

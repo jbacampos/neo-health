@@ -2624,6 +2624,72 @@ class UpdateClassificationTests(unittest.TestCase):
             "libegl-mesa0", "libgbm1", "mesa-libgallium",
         ])
 
+    def test_inst_line_with_trailing_replaces_list_is_valid(self):
+        """O APT pode fechar a linha `Inst` com listas de substituição."""
+        name, suite = neo_health.parse_inst_line(
+            "Inst parted [3.6-6] (3.6-6ubuntu0.1 "
+            "Ubuntu:26.04/resolute-security [amd64]) []"
+        )
+
+        self.assertEqual((name, suite), ("parted", "resolute-security"))
+
+    def test_verbatim_output_with_trailing_lists_is_classified(self):
+        """Saída real de 2026-12-07: 13 aplicáveis (2 com `[]`) e 3 retidas.
+
+        Antes da correção, as linhas terminadas em `[]` eram descartadas: o
+        total reconhecido (11) divergia do resumo (13) e a classificação
+        virava indeterminada — as 9 atualizações de segurança não alertavam.
+        """
+        stdout = "\n".join([
+            "Reading package lists...",
+            "Building dependency tree...",
+            "Reading state information...",
+            "Calculating upgrade...",
+            "The following packages have been kept back:",
+            "  linux-generic linux-headers-generic linux-image-generic",
+            "The following packages will be upgraded:",
+            "  bpftool libicu78 libopeniscsiusr libparted2t64 libzstd1",
+            "  linux-libc-dev linux-perf linux-tools-common login.defs",
+            "  open-iscsi parted passwd zstd",
+            "13 upgraded, 0 newly installed, 0 to remove and 3 not upgraded.",
+            "Inst open-iscsi [2.1.11-3ubuntu3.1] (2.1.11-3ubuntu3.2 "
+            "Ubuntu:26.04/resolute-security [amd64]) []",
+            "Inst libopeniscsiusr [2.1.11-3ubuntu3.1] "
+            "(2.1.11-3ubuntu3.2 Ubuntu:26.04/resolute-security [amd64])",
+            "Inst libzstd1 [1.5.7+dfsg-3] (1.5.7+dfsg-3ubuntu0.1 "
+            "Ubuntu:26.04/resolute-security [amd64])",
+            "Inst login.defs [1:4.17.4-2ubuntu3] (1:4.17.4-2ubuntu3.1 "
+            "Ubuntu:26.04/resolute-security [all])",
+            "Inst passwd [1:4.17.4-2ubuntu3] (1:4.17.4-2ubuntu3.1 "
+            "Ubuntu:26.04/resolute-security [amd64])",
+            "Inst parted [3.6-6] (3.6-6ubuntu0.1 "
+            "Ubuntu:26.04/resolute-security [amd64]) []",
+            "Inst libparted2t64 [3.6-6] (3.6-6ubuntu0.1 "
+            "Ubuntu:26.04/resolute-security [amd64])",
+            "Inst bpftool [7.7.0+7.0.0-44.44] (7.7.0+7.0.0-48.48 "
+            "Ubuntu:26.04/resolute-updates [amd64])",
+            "Inst libicu78 [78.2-2ubuntu1] (78.2-2ubuntu1.1 "
+            "Ubuntu:26.04/resolute-security [amd64])",
+            "Inst linux-libc-dev [7.0.0-44.44] (7.0.0-48.48 "
+            "Ubuntu:26.04/resolute-updates [amd64])",
+            "Inst linux-perf [7.0.0-44.44] (7.0.0-48.48 "
+            "Ubuntu:26.04/resolute-updates [amd64])",
+            "Inst linux-tools-common [7.0.0-44.44] (7.0.0-48.48 "
+            "Ubuntu:26.04/resolute-updates [all])",
+            "Inst zstd [1.5.7+dfsg-3] (1.5.7+dfsg-3ubuntu0.1 "
+            "Ubuntu:26.04/resolute-security [amd64])",
+        ])
+
+        parsed = neo_health.parse_upgrade_simulation(stdout)
+
+        self.assertIsNotNone(parsed)
+        self.assertEqual(len(parsed["applicable"]), 13)
+        self.assertEqual(parsed["important"], 9)
+        self.assertEqual(parsed["kept_back"], [
+            "linux-generic", "linux-headers-generic", "linux-image-generic",
+        ])
+        self.assertEqual(parsed["phased"], [])
+
     def test_block_order_and_inst_position_do_not_matter(self):
         stdout = "\n".join([
             "Reading package lists...",

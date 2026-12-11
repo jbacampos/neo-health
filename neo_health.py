@@ -154,10 +154,16 @@ APT_SUMMARY_PATTERN = re.compile(
 )
 
 # Linha `Inst` da simulação. A versão instalada (entre colchetes) é
-# opcional na saída do APT:
+# opcional na saída do APT e o APT pode acrescentar, AO FINAL da linha,
+# listas de substituição/remoção — inclusive vazias (`[]`):
 #   Inst libdrm2 [2.4.131-1] (2.4.134-3 Ubuntu:26.04/resolute-updates [amd64])
+#   Inst parted [3.6-6] (3.6-6ubuntu0.1 Ubuntu:26.04/resolute-security [amd64]) []
+# Descartar essas linhas invalidava o pacote e, como o número de linhas
+# reconhecidas precisa bater com o resumo, a classificação virava
+# indeterminada — e nenhum alerta de atualização era gerado.
 APT_INST_LINE_PATTERN = re.compile(
-    r"^Inst\s+(?P<package>\S+)\s+(?:\[[^\]]*\]\s+)?\((?P<origin>.*)\)$"
+    r"^Inst\s+(?P<package>\S+)\s+(?:\[[^\]]*\]\s+)?\((?P<origin>.*?)\)"
+    r"(?:\s+\[[^\]]*\])*$"
 )
 
 # Caminho físico do volume de dados do PostgreSQL. O Docker protege
